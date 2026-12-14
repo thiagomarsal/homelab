@@ -10,7 +10,13 @@ here the NIC is **not on the PCI bus at all**, so the host boots without it.
 - Any guest bridged onto that interface has a dead network on that leg, while the
   guest itself is `running` and the host is quorate — so `pve-upgrade-reboot.yml`
   and `qm list` both look healthy
-- Repeated **warm** reboots do not fix it
+- Repeated **warm** reboots do not fix it, and neither does a clean shutdown +
+  power button on. **Only pulling the AC cord fixes it** (see Cause)
+
+> **Status (2026-12-14): known, unfixed, accepted.** No software fix exists for
+> this hardware. pve03 stays in the monthly n8n patch, and the WAN is restored
+> by hand by pulling the power cord after each patch until the NIC is replaced
+> (see [Permanent fix](#permanent-fix)).
 
 The 2026-09-01 case: the monthly patch rebooted pve03 at 02:39 and pfSense lost
 its WAN. Three warm reboots (02:40, 08:38, 09:16) all came up without the card.
@@ -42,15 +48,42 @@ r8169 0000:02:00.0 eth0: RTL8125B, XID 641, IRQ 136
 r8169 0000:02:00.0 enp2s0: renamed from eth0
 ```
 
+A second, worse variant: the BIOS hides the root port itself, so no
+`00:1c.0` lines appear at all and `/sys/bus/pci/devices/0000:00:1c.0` does not
+exist. The firmware's own POST found no card, which shows the fault exists
+before Linux starts (seen 2026-10-01 and 2026-12-14).
+
 ## Cause
 
-A warm reset leaves 3.3V on the M.2 slot and the platform never asserts a
-fundamental reset to the card, so the controller stays in whatever state the
-previous boot left it in and does not answer link training. Cutting power is what
-clears it.
+The M.2 slot on this board is fed from **standby (always-on) power**. As long as
+the AC cord is plugged in, the RTL8125B never loses power: not on a warm reboot,
+not on a full chipset reset, not on shutdown (S5). After a reset the card can be
+left in a state where it never answers PCIe link training, and the only thing
+that clears it is removing AC power.
 
-Two plausible-sounding causes that are **ruled out** on pve03, so don't spend time
-on them:
+The failure is intermittent but frequent: **8 of 9** warm reboots between
+2026-10-01 and 2026-12-01 lost the card. Evidence from
+`journalctl --list-boots` on pve03:
+
+| Previous boot ended with | Card present on next boot |
+|---|---|
+| warm reboot (Oct 1 ×3, Oct 5 ×3, Oct 13, Dec 1) | **no**, 8 times |
+| warm reboot (Nov 1) | yes, once (unexplained) |
+| full chipset reset, `reboot=pci` (Dec 14) | **no** |
+| shutdown + power button, cord still plugged in (Dec 14) | **no** |
+| shutdown + AC cord pulled (every case) | yes, every time |
+
+Causes that are **ruled out** on pve03, so don't spend time on them:
+
+- **Not the reset method.** The default ACPI reset writes `0x06` to port `0xCF9`
+  (hard reset, rails stay up). Tested 2026-12-14 with `echo pci >
+  /sys/kernel/reboot/type` (kernel cold mode → CF9 `0x0E`, a full reset that drops
+  the main rails for a few seconds): the card was still missing. `reboot=pci`
+  does not help.
+- **Not fixable by power-off (S5).** Tested 2026-12-14: clean shutdown, then
+  power button, cord left in. The card was still missing. That is what proves
+  the slot is on standby power.
+- **Not the kernel.** Failures span kernels 7.0.14-14, -20, -26 and -31.
 
 - **Not ASPM.** The kernel logs `ACPI FADT declares the system doesn't support
   PCIe ASPM, so disable it`, so ASPM is already off globally. The r8169
@@ -61,23 +94,27 @@ on them:
 
 ## Recover
 
-**Cold power cycle.** Not `reboot` — the machine must actually lose power:
+**Pull the AC cord.** Rebooting, power-off and the power button do not work, so
+don't spend time on them:
 
 ```bash
-# from the host, if you can still reach it (the LAN NIC is usually fine)
+# from the host, if you can still reach it (the LAN NIC eno1 is fine)
 poweroff
-# then pull power at the wall for ~10s, or hold the power button, and boot it
+# wait for it to go dark, unplug the power cord for ~10s, plug in, press power
+```
+
+Then confirm:
+
+```bash
+ip -br link show enp2s0           # UP
+ip -br link show master vmbr1     # enp2s0 is listed
 ```
 
 Physically reseating the M.2 card also works, and is what was done on
 2026-09-01, but it is strictly more invasive than removing power.
 
-Try the software recovery first — it is installed and costs seconds:
-
-```bash
-systemctl start pcie-nic-recovery.service
-journalctl -t pcie-nic-recovery -b
-```
+Do not expect `pcie-nic-recovery.service` to help. It has failed on every real
+event (see below).
 
 ## Mitigate
 
@@ -98,7 +135,13 @@ being missing, so it never touches a working link. Only NICs behind a real PCIe
 port are registered — a root-complex integrated NIC such as pve03's onboard
 `eno1` has no parent port to reset and is filtered out at install time.
 
-**This is best-effort, not a guarantee.** The slot has no software power control:
+**It has never worked on a real failure.** It ran on every failed boot from
+2026-10-01 to 2026-12-14 and exited `FAILURE` every time. When the BIOS has hidden
+the root port there is nothing left to reset (`/sys/.../0000:00:1c.0/rescan: No
+such file or directory`). It is still installed: it is harmless and its failure
+shows up in `systemctl --failed`. Remove it when the NIC is replaced.
+
+The slot has no software power control:
 
 ```bash
 lspci -vv -s 00:1c.0 | grep SltCap        # PwrCtrl- HotPlug-
@@ -159,5 +202,32 @@ of a **Lenovo ThinkCentre M900 Tiny**, on chipset root port `00:1c.0`
 (`8086:a116`, Q170/Skylake). BIOS `FWKTBFA` 1.191, 2022-06-23.
 
 This is the host that runs pfSense, so its WAN leg is the site's internet. Treat
-any reboot of pve03 as internet-affecting until the recovery service has been
-proven against a real warm reboot.
+**every** reboot of pve03, including the monthly n8n patch, as an internet outage
+that needs someone on site to pull the power cord.
+
+## Permanent fix
+
+Replace the RTL8125B with an **Intel I226-V M.2 2.5GbE** card (~$25–40). Intel
+controllers handle the reset signal properly, so a warm reboot should bring them
+back without a power cycle. Budget pending as of 2026-12-14; until then the
+manual cord pull is the accepted workaround.
+
+pfSense uses a plain bridge, not PCI passthrough, so the swap is host-side only:
+
+1. Fit the card, boot, and note its new interface name (`ip -br link`).
+2. Change `bridge-ports` of `vmbr1` in `/etc/network/interfaces` to the new name
+   and run `ifreload -a`.
+3. Remove `pcie-nic-recovery.service` and `/etc/pcie-nic-recovery.conf`, and drop
+   pve03 from `playbooks/infra/pcie-nic-recovery.yml`.
+4. Prove it: reboot pve03 2–3 times and confirm the WAN comes back every time.
+   With an 8-in-9 failure rate before, three clean reboots is strong evidence.
+
+Alternatives considered and not chosen:
+
+- **Smart plug** that n8n uses to cut AC after shutdown: it works around the
+  problem instead of fixing it, and adds a dependency.
+- **BIOS "Enhanced Power Saving Mode" (ErP)**: might cut standby power in S5,
+  but it disables Wake-on-LAN, still needs shutdown + wake instead of reboot,
+  and is unproven.
+- **Excluding pve03 from the monthly patch**: declined. The user prefers to
+  patch and pull the cord.
