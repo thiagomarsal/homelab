@@ -369,12 +369,6 @@ data:
 
         if (empty($subscribers)) wp_send_json_error('No active subscribers.');
 
-        $thumb = '';
-        if (has_post_thumbnail($post_id)) {
-            $img_url = get_the_post_thumbnail_url($post_id, 'large');
-            $thumb   = '<p style="text-align:center;"><img src="' . esc_url($img_url) . '" alt="" style="max-width:100%;height:auto;border-radius:6px;"></p>';
-        }
-
         $queue_key = 'af_nl_queue_' . $post_id;
         set_transient($queue_key, [
             'subscribers' => $subscribers,
@@ -383,7 +377,7 @@ data:
             'title'       => get_the_title($post),
             'permalink'   => get_permalink($post),
             'excerpt'     => wp_strip_all_tags(get_the_excerpt($post) ?: wp_trim_words($post->post_content, 40)),
-            'thumb'       => $thumb,
+            'post_id'     => $post_id,
             'site_name'   => get_bloginfo('name'),
             'site_url'    => home_url(),
         ], 2 * DAY_IN_SECONDS);
@@ -393,6 +387,28 @@ data:
 
         wp_send_json_success('Queued for ' . count($subscribers) . ' subscribers.');
     });
+
+    // ── Email image: resolved at send time, never at publish time ──────────────
+    // The block editor sets the featured image AFTER wp_insert_post() has fired
+    // transition_post_status (REST handle_featured_media runs post-insert), so a
+    // thumbnail read on publish is usually missing. Resolve it when the batch runs
+    // instead, falling back to the first image in the post body.
+    function af_newsletter_image_url($post_id) {
+        if (has_post_thumbnail($post_id)) {
+            return (string) get_the_post_thumbnail_url($post_id, 'large');
+        }
+        $post = get_post($post_id);
+        if ($post && preg_match('/<img[^>]+src="([^"]+)"/i', $post->post_content, $m)) {
+            return $m[1];
+        }
+        return '';
+    }
+
+    function af_newsletter_thumb_html($post_id) {
+        $img_url = af_newsletter_image_url($post_id);
+        if ($img_url === '') return '';
+        return '<p style="text-align:center;"><img src="' . esc_url($img_url) . '" alt="" style="max-width:100%;height:auto;border-radius:6px;"></p>';
+    }
 
     // ── Queue newsletter on publish — batch-send via WP-Cron ───────────────────
 
@@ -419,12 +435,6 @@ data:
 
         if (empty($subscribers)) return;
 
-        $thumb = '';
-        if (has_post_thumbnail($post->ID)) {
-            $img_url = get_the_post_thumbnail_url($post->ID, 'large');
-            $thumb   = '<p style="text-align:center;"><img src="' . esc_url($img_url) . '" alt="" style="max-width:100%;height:auto;border-radius:6px;"></p>';
-        }
-
         $queue_key = 'af_nl_queue_' . $post->ID;
         set_transient($queue_key, [
             'subscribers' => $subscribers,
@@ -433,7 +443,7 @@ data:
             'title'       => get_the_title($post),
             'permalink'   => get_permalink($post),
             'excerpt'     => wp_strip_all_tags(get_the_excerpt($post) ?: wp_trim_words($post->post_content, 40)),
-            'thumb'       => $thumb,
+            'post_id'     => $post->ID,
             'site_name'   => get_bloginfo('name'),
             'site_url'    => home_url(),
         ], 2 * DAY_IN_SECONDS);
@@ -445,6 +455,10 @@ data:
     add_action('af_newsletter_batch', function($queue_key) {
         $queue = get_transient($queue_key);
         if (!$queue) return;
+
+        $thumb = !empty($queue['post_id'])
+            ? af_newsletter_thumb_html($queue['post_id'])
+            : ($queue['thumb'] ?? ''); // queues created before this fix carry a pre-built 'thumb'
 
         $batch = array_slice($queue['subscribers'], $queue['offset'], AF_BATCH_SIZE);
         if (empty($batch)) {
@@ -472,7 +486,7 @@ data:
       <tr><td style="padding:32px;">
         <p style="margin:0 0 8px;color:#1a2744;font-size:13px;font-weight:bold;text-transform:uppercase;letter-spacing:1px;">New Post</p>
         <h2 style="margin:0 0 20px;color:#1a2744;font-size:24px;line-height:1.3;">' . esc_html($queue['title']) . '</h2>
-        ' . $queue['thumb'] . '
+        ' . $thumb . '
         <p style="margin:20px 0;color:#4a5568;font-size:15px;line-height:1.6;">' . esc_html($queue['excerpt']) . '</p>
         <p style="text-align:center;margin:28px 0 0;">
           <a href="' . esc_url($queue['permalink']) . '" style="background:#1a2744;color:#ffffff;text-decoration:none;padding:12px 28px;border-radius:6px;font-size:15px;font-weight:bold;display:inline-block;">Read Full Post</a>
