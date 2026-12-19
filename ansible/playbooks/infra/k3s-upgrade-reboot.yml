@@ -1,0 +1,133 @@
+---
+# Upgrade and reboot a single k3s node VM (server or agent), then wait until it
+# is genuinely back: Ready, uncordoned, and Longhorn volumes healthy again.
+#
+# Deliberately scoped to ONE node per invocation (pass --limit). Rebooting two
+# nodes before Longhorn has rebuilt its replicas risks losing 2 of 3 copies of a
+# volume, and rebooting two of the three etcd members (k3s-master-2,
+# k3s-master-3, k3s-worker-3) breaks etcd quorum and takes the API down.
+#
+# Suggested order: agents first (k3s-worker-2, -4, -5, -1), then the servers one
+# at a time, k3s-worker-3 and k3s-master-3 before k3s-master-2.
+#
+# Unlike pve-upgrade-reboot.yml this play also drains the node first: a k3s VM
+# reboot would otherwise kill its pods abruptly and strand RWO Longhorn volumes.
+# On failure the node is left cordoned on purpose, so a half-upgraded node never
+# silently takes workloads again; uncordon it by hand once it is understood:
+#   kubectl --context homelab uncordon <node>
+#
+# Usage:
+#   ansible-playbook playbooks/infra/k3s-upgrade-reboot.yml --limit k3s-worker-4
+
+- name: Upgrade and reboot a k3s node
+  hosts: servers:agents
+  serial: 1
+  gather_facts: yes
+
+  vars:
+    # kubectl runs on a different server than the node being rebooted, otherwise
+    # the commands that wait for the node to return would die with it.
+    kubectl_host: "{{ groups['servers'] | difference([inventory_hostname]) | first }}"
+
+  pre_tasks:
+    - name: Refuse to run against more than one node at a time
+      assert:
+        that: ansible_play_hosts | length == 1
+        fail_msg: >-
+          This play must target exactly one node (use --limit). Rebooting several
+          k3s nodes concurrently can take down multiple Longhorn replicas and
+          break etcd quorum.
+      run_once: true
+
+    # Starting from a degraded cluster is how a routine patch turns into an
+    # outage: with one etcd member or one replica holder already down, losing
+    # this node is the second failure.
+    - name: Require every node Ready before touching this one
+      shell: |
+        set -o pipefail
+        k3s kubectl get nodes --no-headers | awk '$2 !~ /^Ready/' | wc -l
+      args:
+        executable: /bin/bash
+      register: notready_before
+      delegate_to: "{{ kubectl_host }}"
+      changed_when: false
+      failed_when: notready_before.stdout | trim != "0"
+
+    - name: Record kernel before upgrade
+      command: uname -r
+      register: kernel_before
+      changed_when: false
+
+  tasks:
+    - name: Cordon and drain the node
+      command: >-
+        k3s kubectl drain {{ inventory_hostname }}
+        --ignore-daemonsets
+        --delete-emptydir-data
+        --timeout=600s
+      delegate_to: "{{ kubectl_host }}"
+
+    - name: apt update + dist-upgrade
+      apt:
+        update_cache: yes
+        upgrade: dist
+        autoremove: yes
+      register: apt_result
+
+    - name: Reboot and wait for the node to answer again
+      reboot:
+        msg: "Ansible rolling k3s upgrade"
+        reboot_timeout: 900
+        post_reboot_delay: 20
+
+    # The Ready condition is read with jsonpath rather than the STATUS column:
+    # while the node is still cordoned that column reads "Ready,SchedulingDisabled".
+    - name: Wait for the node to report Ready
+      shell: >-
+        k3s kubectl get node {{ inventory_hostname }}
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' | grep -qx True
+      args:
+        executable: /bin/bash
+      register: node_ready
+      until: node_ready.rc == 0
+      retries: 60
+      delay: 10
+      delegate_to: "{{ kubectl_host }}"
+      changed_when: false
+
+    - name: Uncordon the node
+      command: k3s kubectl uncordon {{ inventory_hostname }}
+      delegate_to: "{{ kubectl_host }}"
+
+    # Same gate scripts/pve-rolling-upgrade.sh applies between PVE hosts: do not
+    # report success (or let the next node start) until every node is Ready and
+    # every Longhorn volume has rebuilt back to healthy.
+    - name: Wait for all nodes Ready and Longhorn volumes healthy
+      shell: |
+        set -o pipefail
+        notready=$(k3s kubectl get nodes --no-headers | awk '$2 !~ /^Ready/' | wc -l)
+        volumes=$(k3s kubectl get volumes.longhorn.io -n longhorn-system --no-headers | wc -l)
+        unhealthy=$(k3s kubectl get volumes.longhorn.io -n longhorn-system \
+          -o custom-columns=R:.status.robustness --no-headers | awk '$1!="healthy"' | wc -l)
+        echo "notready=$notready volumes=$volumes unhealthy=$unhealthy"
+        [ "$notready" = "0" ] && [ "$volumes" -gt 0 ] && [ "$unhealthy" = "0" ]
+      args:
+        executable: /bin/bash
+      register: cluster_health
+      until: cluster_health.rc == 0
+      retries: 90
+      delay: 20
+      delegate_to: "{{ kubectl_host }}"
+      changed_when: false
+
+    - name: Record kernel after upgrade
+      command: uname -r
+      register: kernel_after
+      changed_when: false
+
+    - name: Report
+      debug:
+        msg: >-
+          {{ inventory_hostname }}: kernel {{ kernel_before.stdout }} ->
+          {{ kernel_after.stdout }} | Ready, uncordoned |
+          {{ cluster_health.stdout_lines | last }}
