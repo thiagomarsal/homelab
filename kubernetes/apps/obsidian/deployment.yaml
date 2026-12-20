@@ -13,6 +13,25 @@ spec:
       labels:
         app: couchdb
     spec:
+      initContainers:
+        - name: copy-config
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - cp /config-src/local.ini /config-dest/local.ini && chmod 666 /config-dest/local.ini
+          resources:
+            requests:
+              memory: "32Mi"
+              cpu: "50m"
+            limits:
+              memory: "64Mi"
+              cpu: "100m"
+          volumeMounts:
+            - name: config-src
+              mountPath: /config-src
+            - name: config-dest
+              mountPath: /config-dest
       containers:
         - name: couchdb
           image: couchdb:3.5
@@ -22,16 +41,24 @@ spec:
           envFrom:
             - secretRef:
                 name: couchdb-secret
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
           volumeMounts:
             - name: data
               mountPath: /opt/couchdb/data
-            - name: config
-              mountPath: /opt/couchdb/etc/local.d/local.ini
-              subPath: local.ini
+            - name: config-dest
+              mountPath: /opt/couchdb/etc/local.d
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: couchdb-data
-        - name: config
+        - name: config-src
           configMap:
             name: couchdb-config
+        - name: config-dest
+          emptyDir: {}
