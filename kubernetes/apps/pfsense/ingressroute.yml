@@ -1,0 +1,34 @@
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: pfsense
+  namespace: pfsense
+  labels:
+    kubernetes.io/service-name: pfsense
+addressType: IPv4
+ports:
+  - name: https
+    protocol: TCP
+    port: 443
+endpoints:
+  - addresses:
+      - 192.168.1.1
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: pfsense
+  namespace: pfsense
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`pfsense.tmf-solutions.com`)
+      kind: Rule
+      services:
+        - name: pfsense
+          port: 443
+          scheme: https
+          serversTransport: pfsense
+  tls: {}
+
