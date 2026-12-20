@@ -7,7 +7,7 @@ spec:
   entryPoints:
     - websecure
   routes:
-    - match: Host(`obsidian.tmf-solutions.com`)
+    - match: Host(`obsidian-sync.tmf-solutions.com`)
       kind: Rule
       services:
         - name: couchdb

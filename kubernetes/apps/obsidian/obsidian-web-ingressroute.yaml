@@ -1,0 +1,15 @@
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: obsidian-web
+  namespace: obsidian
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`obsidian.tmf-solutions.com`)
+      kind: Rule
+      services:
+        - name: obsidian-web
+          port: 3000
+  tls: {}
