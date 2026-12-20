@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: pihole
+  namespace: pihole
+spec:
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: pihole
+  namespace: pihole
+subsets:
+  - addresses:
+      - ip: 192.168.1.5
+    ports:
+      - name: http
+        port: 80
